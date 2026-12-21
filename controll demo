@@ -1,0 +1,192 @@
+#SITL starting command
+#  sim_vehicle.py --no-rebuild -v ArduCopter     --osd     --console     --out=udp:127.0.0.1:14550     --out=udp:172.25.208.1:14551     --mavproxy-args='--cmd "module load graph; graph NAMED_VALUE_FLOAT[TARGETALT].value GLOBAL_POSITION_INT.relative_alt/1000.0"'
+import math
+import time
+
+from pymavlink import mavutil
+from pymavlink.dialects.v20 import ardupilotmega as mav
+
+
+class AltitudeController:
+    def __init__(self):
+        self.target_altitude = 0
+        self.P = 0.22
+        self.I = 0.06
+        self.D = 0.15
+        self.integral = 0.0
+        self.last_update = 0
+        self.last_alt = 0
+    def set_altitude(self, target_alt):
+        
+        position = master.messages.get("GLOBAL_POSITION_INT")
+        if position is None:
+            return
+        if position.time_boot_ms == self.last_update:
+            return
+        if self.last_update == 0:
+            self.last_update = position.time_boot_ms
+            self.last_alt = position.relative_alt / 1000.0
+            return
+
+        dt = (position.time_boot_ms - self.last_update) / 1000.0
+
+        new_alt =  position.relative_alt / 1000.0
+
+        graph_link.mav.named_value_float_send(
+            position.time_boot_ms,
+            b"TARGETALT",
+            float(target_alt)
+        )
+        
+        error = target_alt - new_alt
+
+        P_gain = error * self.P
+        D_gain = (new_alt - self.last_alt) / dt * (-self.D)
+
+        candidate = self.integral + error * dt
+        thrust = P_gain + candidate * self.I + D_gain
+        if not ((thrust > 1.0 and error > 0) or (thrust < 0.0 and error < 0)):
+            self.integral = candidate
+        I_gain = self.integral * self.I
+
+        print(f"PID:{P_gain}, {I_gain}, {D_gain}")
+        
+        self.last_update = position.time_boot_ms
+        self.last_alt = new_alt
+        return max(0.0, min(1.0, P_gain + I_gain + D_gain))
+
+class FlyForwardController:
+    def __init__(self):
+        self.last_update = None
+        position = master.recv_match(type="GLOBAL_POSITION_INT", blocking=True)
+        if position is not None:
+            self.home_location = (position.lat / 1e7, position.lon / 1e7)
+            self.lon_scale = math.cos(math.radians(self.home_location[0]))
+        self.P = 0.01
+        self.I = 0.00002
+        self.D = 0.02
+        self.integral = 0.0
+        self.last_distance = 0
+        self.distance_flown = 0
+
+
+    def fly_forward(self, target_distance_forward):
+        
+        position = master.messages.get("GLOBAL_POSITION_INT")
+        if position is None:
+            return
+        if position.time_boot_ms == self.last_update:
+            return
+        home_lat, home_lon = self.home_location
+        dlat = position.lat / 1e7 - home_lat
+        dlon = math.remainder(position.lon / 1e7 - home_lon, 360.0)
+        self.distance_flown = 111_194.9266 * math.hypot(dlat, dlon * self.lon_scale)
+        if self.last_update is None or position.time_boot_ms < self.last_update:
+            self.last_update = position.time_boot_ms
+            self.last_distance = self.distance_flown
+            self.integral = 0.0
+            return 0.0
+        
+        dt = (position.time_boot_ms - self.last_update) / 1000.0
+        
+        error = target_distance_forward - self.distance_flown
+
+        P_gain = error * self.P
+        D_gain = (self.distance_flown - self.last_distance) / dt * (-self.D)
+
+        candidate = self.integral + error * dt
+        rad = P_gain + candidate * self.I + D_gain
+        if not ((rad > 0.08 and error > 0) or (rad < -0.08 and error < 0)):
+            self.integral = candidate
+        I_gain = self.integral * self.I
+
+        # print(f"PID:{P_gain}, {I_gain}, {D_gain}")
+        
+        self.last_update = position.time_boot_ms
+        self.last_distance = self.distance_flown
+        print(f"Distance forward: {self.distance_flown}")
+        return max(-0.08, min(0.08, -(P_gain + I_gain + D_gain)))
+
+
+def check_if_initialized():
+    heartbeat = master.messages.get("HEARTBEAT")
+    if heartbeat is None or heartbeat.system_status not in (
+        mav.MAV_STATE_STANDBY,
+        mav.MAV_STATE_ACTIVE,
+    ):
+        return False
+
+    ekf = master.messages.get("EKF_STATUS_REPORT")
+    if ekf is None:
+        return False
+
+    return bool(ekf.flags & mav.EKF_POS_HORIZ_ABS)
+
+def send_attitude(pitch, thrust):
+    if thrust is None:
+        return
+    if pitch is None:
+        pitch = 0
+    half_pitch = pitch * 0.5
+    master.mav.set_attitude_target_send(
+        0,
+        master.target_system,
+        master.target_component,
+        mav.ATTITUDE_TARGET_TYPEMASK_BODY_ROLL_RATE_IGNORE | 
+        mav.ATTITUDE_TARGET_TYPEMASK_BODY_PITCH_RATE_IGNORE |
+        mav.ATTITUDE_TARGET_TYPEMASK_BODY_YAW_RATE_IGNORE,
+        [math.cos(half_pitch), 0.0, math.sin(half_pitch), 0.0],
+        0.0,
+        0.0,
+        0.0,
+        thrust
+    )
+
+def MAIN_LOOP():
+    while True:
+        while master.recv_match(blocking=False) is not None:
+            pass
+        if not check_if_initialized():
+           continue
+
+        if not master.motors_armed():
+            master.arducopter_arm()
+
+        global start_time
+        if start_time == 0:
+            start_time = time.monotonic()
+
+        if master.flightmode != "GUIDED" :
+            master.set_mode("GUIDED")
+
+        elapsed = time.monotonic() - start_time
+
+        if elapsed < 15:
+            send_attitude(0, alt_controller.set_altitude(15))
+        elif elapsed < 30:
+            send_attitude(forward_controller.fly_forward(10), alt_controller.set_altitude(15))
+        elif elapsed < 50:
+            send_attitude(0, alt_controller.set_altitude(10))
+        else:
+            master.set_mode("LAND")
+            break
+ 
+
+master = mavutil.mavlink_connection(
+    "udpin:172.25.208.1:14551",
+    source_system=245
+)
+graph_link = mavutil.mavlink_connection(
+    "tcp:172.25.211.129:5762",
+    source_system=1,
+    source_component=191
+)
+
+master.wait_heartbeat()
+print("Heartbeat present")
+alt_controller = AltitudeController()
+forward_controller = FlyForwardController()
+start_time = 0
+
+MAIN_LOOP()
+
